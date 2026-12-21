@@ -63,6 +63,12 @@ no upload path, no clone step, and no credential in the template.
 If your platform cannot present a safe read-only volume, do not host the service: run it locally
 over stdio instead.
 
+Runtime 0.5.0 defaults to no proxy trust when `TRUST_PROXY` is unset or `false`. If an existing
+hosted setup enables proxy trust, check its setting before upgrading: Runtime now accepts only
+explicit immediate-peer IP addresses or bounded CIDRs (IPv4 `/24`–`/32` or IPv6 `/64`–`/128`).
+Blank, unrestricted, numeric hop-count, and named proxy settings are not accepted. This repository
+does not set proxy trust in the deployment template.
+
 ## Sizing
 
 Analysis is CPU-bound and synchronous inside the compiler, so a 0.25 vCPU replica cannot absorb

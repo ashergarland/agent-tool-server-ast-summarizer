@@ -342,13 +342,17 @@ npm run build
 npm run openapi:emit
 npm run metadata:validate
 npm run package:smoke
+npm run artifact:conformance
+npm audit --omit=dev --audit-level=high
+npm audit --audit-level=critical
 docker build -t agent-tool-server-ast-summarizer .
 az bicep build --file infra/main.bicep
 az bicep lint --file infra/main.bicep
+az bicep build-params --file infra/parameters/dev.bicepparam
 ```
 
 CI and Security delegate their generic capability gates to the Agent Tool Platform workflows pinned
-at immutable commit `d3415dd9a7b825ff15fb869236cffbc5ffce5d65`. The shared workflows install,
+at the v0.5.0 commit `dbbce0130d468aeb8424d616ea504d03550974d4`. The shared workflows install,
 format, lint, typecheck, test with coverage, build, generate OpenAPI, validate metadata, audit
 dependencies, scan for secrets, and run CodeQL.
 
@@ -356,6 +360,13 @@ AST keeps its domain validation local: CI invokes both tools inside the containe
 read-only fixture, checks missing-workspace readiness, authenticated HTTP, path confinement,
 implementation-body non-leakage, read-only operation, and unprivileged execution, and builds and
 lints every Bicep entry point and development parameter file.
+
+`artifact:conformance` runs the packed-artifact checks on Linux and Windows. It installs the
+tarball outside the checkout without lifecycle scripts, audits the fresh dependency tree, and
+launches both the installed npm bin and the entrypoint prepared by Runtime's Local Artifact
+Execution Contract v1. With `AST_WORKSPACE_ROOT` set, it exercises both read-only tools, rejects
+absolute paths, traversal and links out of the workspace, and checks for implementation-body
+leaks. Platform Testkit also verifies repeat preparation and detects tampering.
 
 Pushed `vX.Y.Z` tags enter the reusable release workflow, which validates the tag and default-branch
 history, ephemerally stamps the checked-in `0.0.0-development` state, runs the full quality and
