@@ -35,7 +35,7 @@
     "openapi:emit": "tsx scripts/emit-openapi.ts openapi.json",
     "metadata:validate": "agent-tool-validate-metadata --server server.json --package package.json --registry examples/central-registry-entry.json",
     "package:smoke": "tsx scripts/package-smoke.ts",
-    "artifact:conformance": "tsx scripts/package-smoke.ts --local-artifact",
+    "artifact:conformance": "tsx scripts/package-smoke.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
