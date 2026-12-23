@@ -342,13 +342,16 @@ npm run build
 npm run openapi:emit
 npm run metadata:validate
 npm run package:smoke
+npm audit --omit=dev --audit-level=high
+npm audit --audit-level=critical
 docker build -t agent-tool-server-ast-summarizer .
 az bicep build --file infra/main.bicep
 az bicep lint --file infra/main.bicep
+az bicep build-params --file infra/parameters/dev.bicepparam
 ```
 
 CI and Security delegate their generic capability gates to the Agent Tool Platform workflows pinned
-at immutable commit `d3415dd9a7b825ff15fb869236cffbc5ffce5d65`. The shared workflows install,
+at the v0.5.0 commit `dbbce0130d468aeb8424d616ea504d03550974d4`. The shared workflows install,
 format, lint, typecheck, test with coverage, build, generate OpenAPI, validate metadata, audit
 dependencies, scan for secrets, and run CodeQL.
 
@@ -357,12 +360,31 @@ read-only fixture, checks missing-workspace readiness, authenticated HTTP, path 
 implementation-body non-leakage, read-only operation, and unprivileged execution, and builds and
 lints every Bicep entry point and development parameter file.
 
+`package:smoke` is the packed-artifact gate that the release workflow runs before publication. CI
+also runs it on Linux and Windows under its `artifact:conformance` alias. It packs the checkout
+once, or checks the exact file passed with `npm run package:smoke -- --tarball <path>`, and uses
+those bytes throughout. A supplied tarball must carry the checkout's stamped name, version, gitHead
+and dependencies, so an earlier release is refused before it is installed. The script installs the
+tarball outside the checkout with lifecycle scripts disabled and audits that consumer before any
+candidate code runs. The audit always queries the registry, even under an offline npm configuration,
+and fails unless npm logs the advisory request. Runtime then prepares the same tarball under Local
+Artifact Execution Contract v1 through an npm wrapper. That wrapper rejects any dependency tree that
+differs from the audited consumer's production tree, so neither the prepared launch nor Platform
+Testkit's own preparation can run unaudited code. Before launch, the prepared installation is
+re-verified and inventoried again. With `AST_WORKSPACE_ROOT` set, the npm bin and prepared
+entrypoint each exercise both read-only tools. They reject absolute paths, traversal and links out
+of the workspace, and the script checks for implementation-body leaks. Platform Testkit also
+verifies repeat preparation and detects tampering.
+
 Pushed `vX.Y.Z` tags enter the reusable release workflow, which validates the tag and default-branch
-history, ephemerally stamps the checked-in `0.0.0-development` state, runs the full quality and
-packed-artifact smoke suites, publishes through npm Trusted Publishing with OIDC, verifies the public
+history, ephemerally stamps the checked-in `0.0.0-development` state, runs the full quality suite
+and `package:smoke`, publishes through npm Trusted Publishing with OIDC, verifies the public
 package, and creates the GitHub Release. Manual dispatch remains dry-run-only: it requires a stable
 candidate version, performs the same release rehearsal through `npm publish --dry-run`, and publishes
-nothing.
+nothing. The pinned v0.5.0 workflow runs `package:smoke` on the stamped tree immediately before its
+own `npm pack` and does not pass the tarball it publishes. Gating the published file itself requires
+the Platform workflow to run `npm run package:smoke -- --tarball <path>` on that tarball before
+publication.
 
 ## Platform conformance
 

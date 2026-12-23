@@ -18,11 +18,13 @@
     "forceConsistentCasingInFileNames": true,
     "skipLibCheck": true,
     "resolveJsonModule": true,
+    "allowJs": true,
     "types": ["node", "vitest/globals"]
   },
   "include": [
     "src/**/*.ts",
     "scripts/**/*.ts",
+    "scripts/**/*.mjs",
     "tests/**/*.ts",
     "vitest.config.ts",
     "eslint.config.js"

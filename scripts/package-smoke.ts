@@ -5,16 +5,67 @@ import {
   type SpawnSyncOptionsWithStringEncoding,
 } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
-import { access, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import {
+  access,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, relative, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
+import {
+  buildChildEnvironment,
+  materializeNpmLocalArtifact,
+  type NpmArtifactMaterializationOptions,
+  type NpmLocalArtifactSpec,
+} from '@agent-tool-platform/runtime';
+import { runNpmLocalArtifactConformance } from '@agent-tool-platform/testkit/local-artifact';
+import {
+  assertCleanAudit,
+  assertStampedCandidate,
+  auditedConsumerInventory,
+  createInventoryGatedNpm,
+  gateReceipts,
+  inventoryDigest,
+  isWithin,
+  subresourceIntegrity,
+  verifiedPreparedLaunch,
+  type InventoryEntry,
+} from './artifact-gate.js';
+
+/**
+ * Packed-artifact smoke and release gate.
+ *
+ * The pinned Platform release workflow runs `npm run package:smoke` on the stamped release tree
+ * before it publishes, so every check here is unconditional: an external consumer install with
+ * lifecycle scripts disabled and a clean audit, the npm bin, the Runtime-prepared launch, and the
+ * Platform Testkit local-artifact suite. All of them use one tarball: the one this script packs, or
+ * the exact file passed with `--tarball`.
+ */
 
 const repositoryRoot = fileURLToPath(new URL('../', import.meta.url));
 const packageName = '@agent-tool-platform/ast-summarizer';
 const binName = 'agent-tool-ast-summarizer';
+const binTarget = 'dist/mcp/stdio.js';
 const expectedTools = ['get_dependency_graph', 'get_file_skeleton'];
+const registryUrl = 'https://registry.npmjs.org/';
+const registry = `--registry=${registryUrl}`;
+const lifecycleScripts = [
+  'preinstall',
+  'install',
+  'postinstall',
+  'preprepare',
+  'prepare',
+  'postprepare',
+];
 const npmCli = process.env['npm_execpath'];
 
 interface NpmPackFile {
@@ -25,6 +76,7 @@ interface NpmPackResult {
   readonly name: string;
   readonly version: string;
   readonly filename: string;
+  readonly integrity: string;
   readonly size: number;
   readonly unpackedSize: number;
   readonly files: NpmPackFile[];
@@ -61,12 +113,13 @@ const isNpmPackResult = (value: unknown): value is NpmPackResult =>
   typeof value['name'] === 'string' &&
   typeof value['version'] === 'string' &&
   typeof value['filename'] === 'string' &&
+  typeof value['integrity'] === 'string' &&
   typeof value['size'] === 'number' &&
   typeof value['unpackedSize'] === 'number' &&
   Array.isArray(value['files']) &&
   value['files'].every((file) => isRecord(file) && typeof file['path'] === 'string');
 
-const runNode = (arguments_: string[], options: RunOptions = {}): string => {
+const spawnNode = (arguments_: string[], options: RunOptions = {}) => {
   const result = spawnSync(process.execPath, arguments_, {
     cwd: repositoryRoot,
     env: { ...process.env, npm_config_update_notifier: 'false' },
@@ -79,13 +132,23 @@ const runNode = (arguments_: string[], options: RunOptions = {}): string => {
       `Command failed (${process.execPath} ${arguments_.join(' ')}):\n${result.stdout}${result.stderr}`,
     );
   }
-  return result.stdout;
+  return result;
 };
 
-const runNpm = (arguments_: string[], options: RunOptions = {}): string => {
+const runNode = (arguments_: string[], options: RunOptions = {}): string =>
+  spawnNode(arguments_, options).stdout;
+
+const npmArguments = (arguments_: string[]): string[] => {
   assert(npmCli, 'package:smoke must run through npm so the active npm CLI can be reused');
-  return runNode([npmCli, ...arguments_], options);
+  return [npmCli, ...arguments_];
 };
+
+const runNpm = (arguments_: string[], options: RunOptions = {}): string =>
+  runNode(npmArguments(arguments_), options);
+
+/** Candidate code runs without the caller's environment, which may hold release credentials. */
+const candidateEnvironment = (directory: string): NodeJS.ProcessEnv =>
+  buildChildEnvironment({ pathEntries: [dirname(process.execPath)], tempDir: directory });
 
 const nullTerminatedString = (buffer: Buffer, start: number, length: number): string => {
   const field = buffer.subarray(start, start + length);
@@ -96,9 +159,10 @@ const nullTerminatedString = (buffer: Buffer, start: number, length: number): st
     .trim();
 };
 
-const tarFileNames = (tarball: Buffer): string[] => {
+/** Regular files in an npm package tarball, keyed by their path beneath `package/`. */
+const tarFiles = (tarball: Buffer): Map<string, Buffer> => {
   const archive = gunzipSync(tarball);
-  const names: string[] = [];
+  const files = new Map<string, Buffer>();
   let offset = 0;
   while (offset + 512 <= archive.length) {
     const header = archive.subarray(offset, offset + 512);
@@ -111,39 +175,47 @@ const tarFileNames = (tarball: Buffer): string[] => {
     assert(Number.isSafeInteger(size) && size >= 0, `Invalid tar entry size for ${name}`);
 
     const type = String.fromCharCode(header[156] ?? 0);
-    if (type === '\0' || type === '0') names.push(prefix ? `${prefix}/${name}` : name);
+    if (type === '\0' || type === '0') {
+      const path = prefix ? `${prefix}/${name}` : name;
+      assert(path.startsWith('package/'), `Unexpected tar entry outside package/: ${path}`);
+      const packaged = path.slice('package/'.length);
+      assert(!files.has(packaged), `Duplicate tar entry: ${path}`);
+      files.set(packaged, archive.subarray(offset + 512, offset + 512 + size));
+    }
     offset += 512 + Math.ceil(size / 512) * 512;
   }
-  return names;
+  return files;
 };
 
-const assertPackageContents = (packResult: NpmPackResult, tarballBuffer: Buffer): string[] => {
-  const tarFiles = tarFileNames(tarballBuffer)
-    .map((path) => {
-      assert(path.startsWith('package/'), `Unexpected tar entry outside package/: ${path}`);
-      return path.slice('package/'.length);
-    })
-    .sort();
-  const reportedFiles = packResult.files.map((file) => file.path).sort();
-  assert(
-    JSON.stringify(tarFiles) === JSON.stringify(reportedFiles),
-    'The npm pack manifest does not match the files in the actual tarball',
-  );
+interface Candidate {
+  readonly path: string;
+  readonly filename: string;
+  readonly version: string;
+  readonly integrity: string;
+  readonly files: string[];
+  readonly size: number;
+  readonly unpackedSize: number;
+}
 
+/** Checks the exact tarball bytes: file set, publication manifest, bin, and lifecycle scripts. */
+const inspectCandidate = (path: string, tarball: Buffer): Candidate => {
+  const contents = tarFiles(tarball);
+  const files = [...contents.keys()].sort();
   const required = [
     'LICENSE',
     'README.md',
     'dist/index.js',
-    'dist/mcp/stdio.js',
+    binTarget,
     'dist/public.d.ts',
     'dist/public.js',
     'package.json',
   ];
-  for (const path of required) {
-    assert(tarFiles.includes(path), `Packed package is missing ${path}`);
+  for (const file of required) {
+    assert(contents.has(file), `Packed package is missing ${file}`);
   }
 
   const forbidden = [
+    'binding.gyp',
     '.env',
     '.github/',
     '.vscode/',
@@ -159,13 +231,91 @@ const assertPackageContents = (packResult: NpmPackResult, tarballBuffer: Buffer)
     'tsconfig.json',
     'vitest.config.ts',
   ];
-  for (const path of tarFiles) {
+  for (const file of files) {
     const match = forbidden.find(
-      (candidate) => path === candidate || (candidate.endsWith('/') && path.startsWith(candidate)),
+      (candidate) => file === candidate || (candidate.endsWith('/') && file.startsWith(candidate)),
     );
-    assert(!match, `Forbidden development file was packed: ${path}`);
+    assert(!match, `Forbidden development file was packed: ${file}`);
   }
-  return tarFiles;
+
+  const manifest: unknown = JSON.parse(contents.get('package.json')?.toString('utf8') ?? 'null');
+  assert(isRecord(manifest), 'The packed package manifest is not an object');
+  assert(manifest['name'] === packageName, `The tarball is not ${packageName}`);
+  const version = manifest['version'];
+  assert(typeof version === 'string' && version !== '', 'The packed package has no version');
+  const bin = manifest['bin'];
+  assert(isRecord(bin) && bin[binName] === binTarget, 'The packed stdio bin target is wrong');
+  const scripts = manifest['scripts'];
+  assert(
+    !isRecord(scripts) || lifecycleScripts.every((name) => !(name in scripts)),
+    'The packed package declares install lifecycle scripts',
+  );
+
+  return {
+    path,
+    filename: basename(path),
+    version,
+    integrity: subresourceIntegrity(tarball),
+    files,
+    size: tarball.length,
+    unpackedSize: [...contents.values()].reduce((total, file) => total + file.length, 0),
+  };
+};
+
+/** Development path: build and pack the checkout once, and check npm's own report of the bytes. */
+const packCandidate = async (temporaryRoot: string): Promise<Candidate> => {
+  runNpm(['run', 'build']);
+  const packOutput = runNpm([
+    'pack',
+    '--ignore-scripts',
+    '--json',
+    '--pack-destination',
+    temporaryRoot,
+  ]);
+  const packResults: unknown = JSON.parse(packOutput);
+  assert(Array.isArray(packResults) && packResults.length === 1, 'npm pack returned no candidate');
+  const packResult: unknown = packResults[0];
+  assert(isNpmPackResult(packResult), 'npm pack returned malformed package metadata');
+  assert(
+    packResult.name === packageName,
+    `npm pack selected unexpected package ${packResult.name}`,
+  );
+  const path = join(temporaryRoot, packResult.filename);
+  const candidate = inspectCandidate(path, await readFile(path));
+  assert(
+    JSON.stringify(candidate.files) ===
+      JSON.stringify(packResult.files.map((file) => file.path).sort()),
+    'The npm pack manifest does not match the files in the actual tarball',
+  );
+  assert(
+    candidate.integrity === packResult.integrity,
+    'npm pack integrity does not match archive bytes',
+  );
+  assert(candidate.version === packResult.version, 'npm pack reported a different version');
+  return candidate;
+};
+
+/** Release path: the exact tarball another step will publish, checked without repacking. */
+const suppliedCandidate = async (source: string, temporaryRoot: string): Promise<Candidate> => {
+  assert(source.endsWith('.tgz'), `--tarball must name an npm .tgz file: ${source}`);
+  const tarball = await readFile(source);
+  assertStampedCandidate(
+    JSON.parse(tarFiles(tarball).get('package.json')?.toString('utf8') ?? 'null'),
+    JSON.parse(await readFile(join(repositoryRoot, 'package.json'), 'utf8')),
+  );
+  const path = join(temporaryRoot, basename(source));
+  await writeFile(path, tarball, { flag: 'wx' });
+  return inspectCandidate(path, tarball);
+};
+
+const parseArguments = (arguments_: readonly string[]): string | undefined => {
+  if (arguments_.length === 0) return undefined;
+  const [flag, value] = arguments_;
+  assert(
+    arguments_.length === 2 && flag === '--tarball' && value,
+    'Usage: package-smoke.ts [--tarball <exact candidate .tgz>]',
+  );
+  return resolve(value);
 };
 
 class StdioMcpClient {
@@ -179,16 +329,17 @@ class StdioMcpClient {
   public closed = false;
   public readonly exit: Promise<StdioExit>;
 
-  public constructor(command: string, cwd: string) {
-    const env = { ...process.env };
-    delete env['AST_WORKSPACE_ROOT'];
-    delete env['NODE_PATH'];
-    delete env['TSX_TSCONFIG_PATH'];
-
-    this.child = spawn(command, [], {
+  public constructor(command: string, cwd: string, args: string[] = [], workspace?: string) {
+    const env = buildChildEnvironment({
+      pathEntries: [dirname(process.execPath)],
+      tempDir: cwd,
+      extra: workspace === undefined ? {} : { AST_WORKSPACE_ROOT: workspace },
+    });
+    const shell = process.platform === 'win32' && args.length === 0;
+    this.child = spawn(shell ? `"${command}"` : command, args, {
       cwd,
       env,
-      shell: process.platform === 'win32',
+      shell,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     this.child.stdout.setEncoding('utf8');
@@ -202,7 +353,7 @@ class StdioMcpClient {
         this.rejectPending(error);
         rejectExit(error);
       });
-      this.child.once('exit', (code, signal) => {
+      this.child.once('close', (code, signal) => {
         this.flush();
         if (this.pending.size > 0) {
           this.rejectPending(
@@ -320,85 +471,82 @@ class StdioMcpClient {
   }
 }
 
-const main = async () => {
-  const temporaryRoot = await mkdtemp(join(tmpdir(), 'ast-summarizer-package-smoke-'));
-  let client: StdioMcpClient | undefined;
-  try {
-    assert(
-      relative(repositoryRoot, temporaryRoot).startsWith(`..${sep}`),
-      'The external consumer must be outside the source checkout',
-    );
-
-    runNpm(['run', 'build']);
-    const packDirectory = join(temporaryRoot, 'pack');
-    await mkdir(packDirectory);
-    const packOutput = runNpm([
-      'pack',
-      '--ignore-scripts',
+/**
+ * Installs the candidate into an external consumer with lifecycle scripts disabled and audits the
+ * result before any candidate code runs. Its production tree becomes the audited inventory every
+ * Runtime-prepared tree must reproduce exactly.
+ */
+const installConsumer = async (consumerDirectory: string, candidate: Candidate) => {
+  await mkdir(consumerDirectory);
+  const consumerManifest = {
+    name: 'ast-package-smoke-consumer',
+    private: true,
+    type: 'module',
+    dependencies: { [packageName]: `file:../${candidate.filename}` },
+    // Type declarations for the compile check only; Runtime never installs them.
+    devDependencies: { '@types/node': '22.20.1' },
+  };
+  await writeFile(
+    join(consumerDirectory, 'package.json'),
+    `${JSON.stringify(consumerManifest, null, 2)}\n`,
+  );
+  runNpm(['install', '--ignore-scripts', '--no-audit', '--no-fund', registry], {
+    cwd: consumerDirectory,
+  });
+  const audited = await auditedConsumerInventory(consumerDirectory, {
+    packageName,
+    version: candidate.version,
+    integrity: candidate.integrity,
+  });
+  // `--offline=false` overrides any npmrc or environment setting that would skip the advisory
+  // request, and the http log is the evidence that the request was made.
+  const audit = spawnNode(
+    npmArguments([
+      'audit',
+      '--audit-level=low',
       '--json',
-      '--pack-destination',
-      packDirectory,
-    ]);
-    const packResults: unknown = JSON.parse(packOutput);
-    assert(
-      Array.isArray(packResults) && packResults.length === 1,
-      'npm pack returned no candidate',
-    );
-    const packResult: unknown = packResults[0];
-    assert(isNpmPackResult(packResult), 'npm pack returned malformed package metadata');
-    assert(
-      packResult.name === packageName,
-      `npm pack selected unexpected package ${packResult.name}`,
-    );
+      '--offline=false',
+      '--loglevel=http',
+      registry,
+    ]),
+    { cwd: consumerDirectory },
+  );
+  assertCleanAudit(audit.stdout, audit.stderr, audited, registryUrl);
+  process.stdout.write(
+    `External consumer audit: found 0 vulnerabilities; ${audited.length} production packages, ` +
+      `inventory ${inventoryDigest(audited)}.\n`,
+  );
 
-    const tarballPath = join(packDirectory, packResult.filename);
-    const tarballBuffer = await readFile(tarballPath);
-    const packedFiles = assertPackageContents(packResult, tarballBuffer);
+  const installedPackage = join(
+    consumerDirectory,
+    'node_modules',
+    '@agent-tool-platform',
+    'ast-summarizer',
+  );
+  const installedManifest: unknown = JSON.parse(
+    await readFile(join(installedPackage, 'package.json'), 'utf8'),
+  );
+  assert(isRecord(installedManifest), 'Installed package manifest is not an object');
+  assert(
+    installedManifest['name'] === packageName,
+    'External consumer installed the wrong package',
+  );
+  assert(
+    installedManifest['version'] === candidate.version,
+    'Installed package version differs from the packed candidate',
+  );
+  const installedBin = installedManifest['bin'];
+  assert(
+    isRecord(installedBin) && installedBin[binName] === binTarget,
+    'Installed package has an unexpected stdio bin target',
+  );
+  const scripts = installedManifest['scripts'];
+  assert(
+    !isRecord(scripts) || lifecycleScripts.every((name) => !(name in scripts)),
+    'The packed package declares install lifecycle scripts',
+  );
 
-    const consumerDirectory = join(temporaryRoot, 'consumer');
-    await mkdir(consumerDirectory);
-    await writeFile(
-      join(consumerDirectory, 'package.json'),
-      `${JSON.stringify({ name: 'ast-package-smoke-consumer', private: true, type: 'module' }, null, 2)}\n`,
-    );
-    runNpm(
-      [
-        'install',
-        '--ignore-scripts',
-        '--no-audit',
-        '--no-fund',
-        '--package-lock=false',
-        tarballPath,
-        '@types/node@22.20.1',
-      ],
-      { cwd: consumerDirectory },
-    );
-
-    const installedPackage = join(
-      consumerDirectory,
-      'node_modules',
-      '@agent-tool-platform',
-      'ast-summarizer',
-    );
-    const installedManifest: unknown = JSON.parse(
-      await readFile(join(installedPackage, 'package.json'), 'utf8'),
-    );
-    assert(isRecord(installedManifest), 'Installed package manifest is not an object');
-    assert(
-      installedManifest['name'] === packageName,
-      'External consumer installed the wrong package',
-    );
-    assert(
-      installedManifest['version'] === packResult.version,
-      'Installed package version differs from the packed candidate',
-    );
-    const installedBin = installedManifest['bin'];
-    assert(
-      isRecord(installedBin) && installedBin[binName] === 'dist/mcp/stdio.js',
-      'Installed package has an unexpected stdio bin target',
-    );
-
-    const consumerSource = `
+  const consumerSource = `
 import {
   astManifest,
   astSummarizerCapability,
@@ -415,66 +563,64 @@ const useGraph = (result: GetDependencyGraphOutput): readonly string[] => result
 
 void [astManifest, astSummarizerCapability, skeletonInput, graphInput, useSkeleton, useGraph];
 `;
-    await writeFile(join(consumerDirectory, 'consumer.ts'), consumerSource.trimStart());
-    await writeFile(
-      join(consumerDirectory, 'tsconfig.json'),
-      `${JSON.stringify(
-        {
-          compilerOptions: {
-            module: 'NodeNext',
-            moduleResolution: 'NodeNext',
-            noEmit: true,
-            strict: true,
-            target: 'ES2022',
-          },
-          include: ['consumer.ts'],
+  await writeFile(join(consumerDirectory, 'consumer.ts'), consumerSource.trimStart());
+  await writeFile(
+    join(consumerDirectory, 'tsconfig.json'),
+    `${JSON.stringify(
+      {
+        compilerOptions: {
+          module: 'NodeNext',
+          moduleResolution: 'NodeNext',
+          noEmit: true,
+          strict: true,
+          target: 'ES2022',
         },
-        null,
-        2,
-      )}\n`,
-    );
-    const typescriptCli = join(consumerDirectory, 'node_modules', 'typescript', 'bin', 'tsc');
-    await access(typescriptCli, fsConstants.R_OK);
-    runNode([typescriptCli, '--project', 'tsconfig.json'], { cwd: consumerDirectory });
+        include: ['consumer.ts'],
+      },
+      null,
+      2,
+    )}\n`,
+  );
+  const typescriptCli = join(consumerDirectory, 'node_modules', 'typescript', 'bin', 'tsc');
+  await access(typescriptCli, fsConstants.R_OK);
+  runNode([typescriptCli, '--project', 'tsconfig.json'], {
+    cwd: consumerDirectory,
+    env: candidateEnvironment(consumerDirectory),
+  });
 
-    await writeFile(
-      join(consumerDirectory, 'consumer.mjs'),
-      `import { astManifest, astSummarizerCapability } from '${packageName}';\n` +
-        `if (astSummarizerCapability.manifest !== astManifest) throw new Error('Public exports do not compose');\n`,
-    );
-    runNode(['consumer.mjs'], { cwd: consumerDirectory });
+  await writeFile(
+    join(consumerDirectory, 'consumer.mjs'),
+    `import { astManifest, astSummarizerCapability } from '${packageName}';\n` +
+      `if (astSummarizerCapability.manifest !== astManifest) throw new Error('Public exports do not compose');\n`,
+  );
+  runNode(['consumer.mjs'], {
+    cwd: consumerDirectory,
+    env: candidateEnvironment(consumerDirectory),
+  });
 
-    const installedEntry = join(installedPackage, 'dist', 'mcp', 'stdio.js');
-    await access(installedEntry, fsConstants.R_OK);
-    const binPath = join(
-      consumerDirectory,
-      'node_modules',
-      '.bin',
-      process.platform === 'win32' ? `${binName}.cmd` : binName,
+  const installedEntry = join(installedPackage, binTarget);
+  await access(installedEntry, fsConstants.R_OK);
+  const binPath = join(
+    consumerDirectory,
+    'node_modules',
+    '.bin',
+    process.platform === 'win32' ? `${binName}.cmd` : binName,
+  );
+  await access(binPath, fsConstants.R_OK);
+  if (process.platform !== 'win32') {
+    const binStats = await stat(binPath);
+    assert((binStats.mode & 0o111) !== 0, 'Installed stdio executable is not executable');
+    assert(
+      (await realpath(binPath)) === (await realpath(installedEntry)),
+      'npm bin resolves elsewhere',
     );
-    await access(binPath, fsConstants.R_OK);
-    if (process.platform !== 'win32') {
-      const binStats = await stat(binPath);
-      assert((binStats.mode & 0o111) !== 0, 'Installed stdio executable is not executable');
-      assert(
-        (await realpath(binPath)) === (await realpath(installedEntry)),
-        'npm bin resolves elsewhere',
-      );
-    }
+  }
 
-    const fixtureDirectory = join(temporaryRoot, 'fixture');
-    await mkdir(join(fixtureDirectory, 'src'), { recursive: true });
-    await writeFile(
-      join(fixtureDirectory, 'src', 'types.ts'),
-      'export interface User { id: string }\n',
-    );
-    await writeFile(
-      join(fixtureDirectory, 'src', 'main.ts'),
-      "import type { User } from './types.js';\n" +
-        'export function createUser(id: string): User { return { id }; }\n',
-    );
+  return { binPath, audited };
+};
 
-    client = new StdioMcpClient(binPath, fixtureDirectory);
+const exerciseMcp = async (client: StdioMcpClient, outsideFile: string) => {
+  try {
     const initialized = await client.initialize();
     assert(
       initialized.result?.serverInfo,
@@ -504,7 +650,10 @@ void [astManifest, astSummarizerCapability, skeletonInput, graphInput, useSkelet
       arguments: { path: 'src/main.ts' },
     });
     const skeletonResult = skeleton.result?.['structuredContent'];
-    assert(!skeleton.error && skeleton.result?.['isError'] !== true, 'get_file_skeleton failed');
+    assert(
+      !skeleton.error && skeleton.result?.['isError'] !== true,
+      `get_file_skeleton failed: ${JSON.stringify(skeleton.error ?? skeleton.result)}`,
+    );
     assert(isRecord(skeletonResult), 'get_file_skeleton returned no structured content');
     const skeletonText = skeletonResult['skeleton'];
     assert(
@@ -513,7 +662,7 @@ void [astManifest, astSummarizerCapability, skeletonInput, graphInput, useSkelet
       'get_file_skeleton returned no declaration signature',
     );
     assert(
-      !skeletonText.includes('return { id }'),
+      !JSON.stringify(skeleton.result).includes('astBodyDecoy'),
       'get_file_skeleton leaked an implementation body',
     );
 
@@ -522,13 +671,46 @@ void [astManifest, astSummarizerCapability, skeletonInput, graphInput, useSkelet
       arguments: { path: 'src/main.ts', maxDepth: 2 },
     });
     const graphResult = graph.result?.['structuredContent'];
-    assert(!graph.error && graph.result?.['isError'] !== true, 'get_dependency_graph failed');
+    assert(
+      !graph.error && graph.result?.['isError'] !== true,
+      `get_dependency_graph failed: ${JSON.stringify(graph.error ?? graph.result)}`,
+    );
     assert(isRecord(graphResult), 'get_dependency_graph returned no structured content');
     const graphFiles = graphResult['files'];
     assert(
       Array.isArray(graphFiles) && graphFiles.includes('src/types.ts'),
       'Dependency graph missed src/types.ts',
     );
+
+    // All three paths name real source files outside the configured workspace.
+    for (const name of expectedTools) {
+      for (const [path, code] of [
+        [outsideFile, 'bad_request'],
+        ['../outside/private.ts', 'forbidden'],
+        ['outside-link/private.ts', 'forbidden'],
+      ]) {
+        const response = await client.request('tools/call', { name, arguments: { path } });
+        const content = response.result?.['content'];
+        assert(
+          response.result?.['isError'] === true &&
+            response.result['structuredContent'] === undefined &&
+            Array.isArray(content) &&
+            isRecord(content[0]) &&
+            typeof content[0]['text'] === 'string',
+          `${name} did not reject an out-of-workspace source file`,
+        );
+        const message: unknown = JSON.parse(content[0]['text']);
+        assert(
+          isRecord(message) && message['code'] === code,
+          `${name}: expected ${code} for ${path}`,
+        );
+        assert(
+          !content[0]['text'].includes('outsideDecoy') &&
+            !content[0]['text'].includes(JSON.stringify(outsideFile).slice(1, -1)),
+          `${name} leaked external source or an absolute path`,
+        );
+      }
+    }
 
     const exit = await client.shutdown();
     assert(exit.code === 0, `Installed stdio executable exited with code ${exit.code}`);
@@ -537,14 +719,170 @@ void [astManifest, astSummarizerCapability, skeletonInput, graphInput, useSkelet
       `Non-protocol stdout detected: ${client.nonProtocolOutput.join('\n')}`,
     );
     assert(client.stderr === '', `Installed stdio executable wrote to stderr:\n${client.stderr}`);
+  } finally {
+    if (!client.closed) await client.terminate();
+  }
+};
 
+/**
+ * Prepares the candidate through Runtime with npm gated on the audited inventory, then re-verifies
+ * the installation and its dependency tree immediately before the prepared launch.
+ */
+const exercisePreparedArtifact = async (
+  candidate: Candidate,
+  audited: readonly InventoryEntry[],
+  temporaryRoot: string,
+  consumerDirectory: string,
+  fixtureDirectory: string,
+  outsideFile: string,
+) => {
+  assert(npmCli, 'package smoke must run through npm');
+  const gateDirectory = join(temporaryRoot, 'npm-gate');
+  const spec = {
+    packageName,
+    version: candidate.version,
+    binName,
+    integrity: candidate.integrity,
+    lifecycleScripts: 'forbidden',
+  } satisfies NpmLocalArtifactSpec;
+  const materialization = {
+    root: join(temporaryRoot, 'materialized'),
+    source: { kind: 'archive', path: candidate.path },
+    npmCliPath: await createInventoryGatedNpm(gateDirectory, npmCli, audited),
+  } satisfies NpmArtifactMaterializationOptions;
+
+  const prepared = await materializeNpmLocalArtifact(spec, materialization);
+  const modules = join(materialization.root, ...prepared.layout.split('/'), 'node_modules');
+  assert(
+    prepared.launch.entrypointPath === join(modules, ...packageName.split('/'), binTarget),
+    'The prepared launch did not select the declared entrypoint',
+  );
+  assert(prepared.verification.integrity === candidate.integrity, 'Prepared integrity changed');
+  const runtime: unknown = JSON.parse(
+    await readFile(join(modules, '@agent-tool-platform', 'runtime', 'package.json'), 'utf8'),
+  );
+  assert(
+    isRecord(runtime) && runtime['version'] === '0.5.0',
+    'The prepared package did not install Runtime 0.5.0',
+  );
+
+  const verified = await verifiedPreparedLaunch(spec, materialization, audited);
+  await exerciseMcp(
+    new StdioMcpClient(
+      verified.launch.executablePath,
+      consumerDirectory,
+      [verified.launch.entrypointPath],
+      fixtureDirectory,
+    ),
+    outsideFile,
+  );
+
+  // Testkit prepares and launches its own installation; the gated npm checks it before launch.
+  const testkitRoot = join(temporaryRoot, 'testkit');
+  const conformance = await runNpmLocalArtifactConformance({
+    spec,
+    materialization: { ...materialization, root: testkitRoot },
+    expectedOutput: '',
+  });
+  assert(conformance.failures.length === 0, 'Platform Testkit reported failures');
+
+  const receipts = await gateReceipts(gateDirectory);
+  const expected = inventoryDigest(audited);
+  assert(
+    receipts.length === 2 &&
+      receipts.every((receipt) => receipt.inventory === expected) &&
+      isWithin(materialization.root, receipts[0]?.workspace ?? '') &&
+      isWithin(testkitRoot, receipts[1]?.workspace ?? ''),
+    'Missing evidence that both Runtime installations matched the audited inventory',
+  );
+  process.stdout.write(
+    `Runtime-prepared dependencies matched the audited inventory before launch ` +
+      `(${receipts.length} gated installations, ${expected}).\n` +
+      `Local Artifact Execution Contract v1: ${conformance.checks.length} Testkit checks passed; ` +
+      `installation ${verified.verification.installationDigest}.\n`,
+  );
+};
+
+const main = async () => {
+  assert(npmCli, 'package smoke must run through npm');
+  const suppliedTarball = parseArguments(process.argv.slice(2));
+  const temporaryRoot = await realpath(
+    await mkdtemp(join(tmpdir(), 'ast-summarizer-package-smoke-')),
+  );
+  try {
+    const fromCheckout = relative(await realpath(repositoryRoot), temporaryRoot);
+    assert(
+      fromCheckout.startsWith(`..${sep}`) || isAbsolute(fromCheckout),
+      'The external consumer must be outside the source checkout',
+    );
+    const candidate =
+      suppliedTarball === undefined
+        ? await packCandidate(temporaryRoot)
+        : await suppliedCandidate(suppliedTarball, temporaryRoot);
+
+    const consumerDirectory = join(temporaryRoot, 'consumer');
+    const { binPath, audited } = await installConsumer(consumerDirectory, candidate);
+    const fixtureDirectory = join(temporaryRoot, 'fixture');
+    const outsideDirectory = join(temporaryRoot, 'outside');
+    const outsideFile = join(outsideDirectory, 'private.ts');
+    const fixtures = {
+      'src/types.ts': 'export interface User { id: string }\n',
+      'src/main.ts':
+        "import type { User } from './types.js';\n" +
+        'export function createUser(id: string): User { const astBodyDecoy = { id }; return astBodyDecoy; }\n',
+    };
+    await mkdir(join(fixtureDirectory, 'src'), { recursive: true });
+    await mkdir(outsideDirectory);
+    const outsideSource = 'export const outsideDecoy = 42;\n';
+    await writeFile(outsideFile, outsideSource);
+    for (const [path, source] of Object.entries(fixtures)) {
+      await writeFile(join(fixtureDirectory, path), source);
+    }
+    // A Windows junction exercises the same escaping realpath without requiring elevated symlinks.
+    await symlink(
+      outsideDirectory,
+      join(fixtureDirectory, 'outside-link'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
+    const originalEntries = (await readdir(fixtureDirectory, { recursive: true })).sort();
+
+    await exerciseMcp(new StdioMcpClient(binPath, fixtureDirectory), outsideFile);
+    await exercisePreparedArtifact(
+      candidate,
+      audited,
+      temporaryRoot,
+      consumerDirectory,
+      fixtureDirectory,
+      outsideFile,
+    );
+
+    assert(
+      JSON.stringify((await readdir(fixtureDirectory, { recursive: true })).sort()) ===
+        JSON.stringify(originalEntries),
+      'AST calls changed workspace entries',
+    );
+    for (const [path, source] of Object.entries(fixtures)) {
+      assert(
+        (await readFile(join(fixtureDirectory, path), 'utf8')) === source,
+        `AST calls modified ${path}`,
+      );
+    }
+    assert(
+      (await readFile(outsideFile, 'utf8')) === outsideSource,
+      'AST calls modified the outside fixture',
+    );
+    if (suppliedTarball !== undefined) {
+      assert(
+        subresourceIntegrity(await readFile(suppliedTarball)) === candidate.integrity,
+        'The supplied tarball changed while it was being verified',
+      );
+    }
     process.stdout.write(
-      `Package smoke passed for ${packResult.name}@${packResult.version}: ` +
-        `${packedFiles.length} files, ${packResult.size} packed bytes, ` +
-        `${packResult.unpackedSize} unpacked bytes.\n`,
+      `Package smoke passed for ${packageName}@${candidate.version}: ` +
+        `${candidate.files.length} files, ${candidate.size} packed bytes, ` +
+        `${candidate.unpackedSize} unpacked bytes, ${candidate.integrity}.\n`,
     );
   } finally {
-    if (client && !client.closed) await client.terminate();
     await rm(temporaryRoot, { recursive: true, force: true, maxRetries: 3 });
   }
 };

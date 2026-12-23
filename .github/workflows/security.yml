@@ -13,10 +13,10 @@ permissions:
   packages: read
 
 jobs:
-  # agent-tool-platform workflow pin: d3415dd9a7b825ff15fb869236cffbc5ffce5d65
+  # Agent Tool Platform v0.5.0
   capability-security:
     permissions:
       contents: read
       security-events: write
       packages: read
-    uses: ashergarland/agent-tool-platform/.github/workflows/capability-security.yml@d3415dd9a7b825ff15fb869236cffbc5ffce5d65
+    uses: ashergarland/agent-tool-platform/.github/workflows/capability-security.yml@dbbce0130d468aeb8424d616ea504d03550974d4
