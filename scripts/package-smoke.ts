@@ -806,6 +806,10 @@ const exercisePreparedArtifact = async (
 const main = async () => {
   assert(npmCli, 'package smoke must run through npm');
   const suppliedTarball = parseArguments(process.argv.slice(2));
+  const receipt = process.env['ATP_SMOKE_INTEGRITY_FILE'];
+  if (receipt !== undefined) {
+    assert(suppliedTarball !== undefined && isAbsolute(receipt), 'Invalid smoke receipt request');
+  }
   const temporaryRoot = await realpath(
     await mkdtemp(join(tmpdir(), 'ast-summarizer-package-smoke-')),
   );
@@ -876,6 +880,9 @@ const main = async () => {
         subresourceIntegrity(await readFile(suppliedTarball)) === candidate.integrity,
         'The supplied tarball changed while it was being verified',
       );
+      if (receipt !== undefined) {
+        await writeFile(receipt, `${candidate.integrity}\n`, { flag: 'wx' });
+      }
     }
     process.stdout.write(
       `Package smoke passed for ${packageName}@${candidate.version}: ` +
