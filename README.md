@@ -381,10 +381,11 @@ history, ephemerally stamps the checked-in `0.0.0-development` state, runs the f
 and `package:smoke`, publishes through npm Trusted Publishing with OIDC, verifies the public
 package, and creates the GitHub Release. Manual dispatch remains dry-run-only: it requires a stable
 candidate version, performs the same release rehearsal through `npm publish --dry-run`, and publishes
-nothing. The pinned v0.5.0 workflow runs `package:smoke` on the stamped tree immediately before its
-own `npm pack` and does not pass the tarball it publishes. Gating the published file itself requires
-the Platform workflow to run `npm run package:smoke -- --tarball <path>` on that tarball before
-publication.
+nothing. The release workflow packs once and passes the candidate to
+`npm run package:smoke -- --tarball <path>`. When the workflow sets `ATP_SMOKE_INTEGRITY_FILE`,
+the smoke test writes the SHA-512 integrity of the verified archive to that new file after all checks
+pass. The workflow compares it with the original pack result and rechecks the file before npm
+publication or dry run. Ordinary checkout smoke tests still build their own archive.
 
 ## Platform conformance
 

@@ -39,6 +39,19 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run format:check
       - run: npm run artifact:conformance
+      - name: Verify the supplied archive and smoke receipt
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="$(mktemp -d "$RUNNER_TEMP/packed.XXXXXXXX")"
+          npm run build
+          npm pack --ignore-scripts --json --pack-destination "$target" > "$target/pack.json"
+          archive="$target/$(node -p "require(process.argv[1])[0].filename" "$target/pack.json")"
+          export ATP_SMOKE_INTEGRITY_FILE="$target/receipt"
+          npm run package:smoke -- --tarball "$archive"
+          node -p "require(process.argv[1])[0].integrity" "$target/pack.json" | cmp - "$target/receipt"
+          printf 'sha512-%s\n' "$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)" | cmp - "$target/receipt"
 
   container:
     needs: capability
