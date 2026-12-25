@@ -16,13 +16,14 @@ permissions:
   id-token: write
 
 jobs:
-  # Agent Tool Platform v0.5.0
+  # Exact-archive capability release workflow
   release:
     permissions:
       contents: write
       id-token: write
-    uses: ashergarland/agent-tool-platform/.github/workflows/capability-release.yml@dbbce0130d468aeb8424d616ea504d03550974d4
+    uses: ashergarland/agent-tool-platform/.github/workflows/capability-release.yml@bcdca01d85084322d93996eccc933af54c04bbf9
     with:
+      smoke_packed_tarball: true
       version: ${{ github.event_name == 'workflow_dispatch' && inputs.version || '' }}
       dry_run: ${{ github.event_name == 'workflow_dispatch' }}
       recover_github_release: false
