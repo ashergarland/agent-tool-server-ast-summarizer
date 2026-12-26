@@ -65,10 +65,17 @@ The output includes relative `path`, `language`, rendered `skeleton`, line count
 syntax `diagnostics`, `metrics`, `complete`, `truncated`, `limitsReached` and `warnings`. It is a
 declaration projection, not compilable source or an implementation. The
 [projection description](../README.md#what-a-skeleton-contains) lists retained declarations,
-visibility, JavaScript CommonJS shapes, type inference and removed expressions. In particular bodies,
-initializers and literal values are not returned; unsafe or unavailable types can become `unknown`.
+visibility, JavaScript CommonJS shapes, type inference and removed expressions. Bodies and runtime
+initializers are omitted; inferred types that would restate literal values are suppressed. Explicit
+type syntax can retain literal types, and literal property names and module specifiers can also
+appear. Unsafe or unavailable types can become `unknown`.
 Malformed syntax gives a recovery projection with diagnostics and `complete: false`. Bounded
 declaration/member output and truncated documentation are reported, not silently sliced JSON.
+
+For example, `export const mode: "ready" = "ready";` projects as
+`export const mode: "ready";`: the explicit literal type remains, but the runtime initializer is
+omitted. This is a source-derived illustration without a dedicated test; see
+[`renderTypeNode`](../src/ast/type-text.ts) and the [projector](../src/ast/projector.ts).
 
 Examples, with workspace files supplied by the caller's environment:
 
@@ -95,7 +102,7 @@ Packages are external and not traversed. This is neither a complete build graph 
 
 | Context / input                                                                                              | Observable result                                                                                                                                                  | Evidence                                           |
 | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------- |
-| `src/a.ts` imports `./b.js`, with `src/b.ts` present; request `{"path":"src/a.ts","maxDepth":0}`            | `files` contains only `src/a.ts`; the edge to `src/b.ts` has `traversed: false`, `truncated: true`, `complete: false`, and `limitsReached` includes `maxDepth`.   | [Graph tests](../tests/unit/ast/graph.test.ts)     |
+| `src/a.ts` imports `./b.js`, with `src/b.ts` present; request `{"path":"src/a.ts","maxDepth":0}`            | `files` contains only `src/a.ts`; the edge has `traversed: false`. Graph: `truncated: true`, `complete: false`, `limitsReached` includes `maxDepth`.                 | [Graph tests](../tests/unit/ast/graph.test.ts)     |
 | Entry imports package `express` and missing `./missing.js`                                                   | Package is listed in `external`, missing import in `unresolved` with reason `missing`; neither is read as a local source file.                                     | [Graph tests](../tests/unit/ast/graph.test.ts)     |
 | A dependency has malformed syntax                                                                            | The file is visited, diagnostics identify it, and `complete` is false.                                                                                            | [Graph tests](../tests/unit/ast/graph.test.ts)     |
 
