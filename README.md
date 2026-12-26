@@ -24,6 +24,9 @@ writes, installs, clones, or generates source, and it never sends source to an e
 Each tool publishes routing metadata — `useWhen`, `doNotUseWhen`, `nextSteps`, and `scope` — so an
 agent can choose between them without trial and error.
 
+See the [capability specification](docs/capability-specification.md) for observed behavior,
+acceptance examples, evidence and open decisions.
+
 **The server reads source from its own filesystem; a caller only ever sends a path string.** That
 single rule decides which deployment shapes work. Read [`docs/use-cases.md`](docs/use-cases.md)
 before planning a deployment — in particular, pointing VS Code at a remote instance is not
@@ -316,6 +319,13 @@ The deployment is an example, not an implied Azure dependency in the application
 metadata, not a claim that the package has already been published. No public remote exists, so none
 is advertised. `npm run metadata:validate` runs the platform's `agent-tool-validate-metadata`
 binary, which rejects placeholder values, identity drift, version drift, and untruthful remotes.
+
+The locally validated [`examples/central-registry-entry.json`](examples/central-registry-entry.json)
+is example metadata for that validator, not a direct submission to the separate
+[source catalog](https://github.com/ashergarland/agent-tool-server-registry/blob/6fa7d51c1b4186688255905ac7ad3f08c0f377fa/CONTRIBUTING.md)
+or an entry in the Platform Capability Registry. Source catalog changes are handwritten in that
+repository's `catalog.json` and checked there with offline `npm run verify`; they do not require a
+per-server entries directory or catalog generation.
 
 ## Troubleshooting
 
