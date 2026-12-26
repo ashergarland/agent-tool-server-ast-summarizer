@@ -2,6 +2,14 @@
 
 <!-- What changed and why? -->
 
+## Specification and evidence (advisory pilot)
+
+<!-- Before implementing a behavior change, propose the spec delta and concrete positive and
+negative acceptance examples. For a bug fix, capture the intended rule and failing example; flag
+disputed intent for the owner. For no observable change, explain why and identify regression evidence.
+Record affected cross-repository owners and exact version/revision pins, verification, documentation
+updates, unresolved decisions and evidence gaps. -->
+
 ## Validation
 
 - [ ] Formatting, linting, typechecking, tests/coverage, and build pass
